@@ -2,66 +2,102 @@ import express from 'express';
 import { createClient } from '@supabase/supabase-js';
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
-// Initialize Supabase service-role client on the server (never expose service_role in frontend)
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY
-);
+// Allow browser previews (e.g., ViberHub UI) to call backend endpoints safely
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Telegram-Bot-Api-Secret-Token');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+// Initialize Supabase service-role client only when env vars are present
+const supabase = (supabaseUrl && supabaseKey)
+  ? createClient(supabaseUrl, supabaseKey)
+  : null;
 
 // Health check endpoint for Render / Railway uptime monitoring
 app.get('/health', (_req, res) => {
-  res.status(200).json({ ok: true, service: 'viberhub-webhook' });
+  res.status(200).json({
+    ok: true,
+    service: 'viberhub-webhook',
+    supabaseConfigured: Boolean(supabase)
+  });
 });
 
 // Helper: upsert contact, store incoming message, and return matching auto-reply
 async function recordIncomingMessage({ channel, externalUserId, name, text }) {
-  const { data: contact } = await supabase
-    .from('contacts')
-    .upsert({
-      channel,
-      external_user_id: String(externalUserId),
-      name: name || `${channel} User`,
-      notes: text
-    }, { onConflict: 'channel,external_user_id' })
-    .select()
-    .single();
-
-  if (contact?.id) {
-    await supabase.from('messages').insert({
-      contact_id: contact.id,
-      sender: 'user',
-      text
-    });
-  }
-
-  // Respect per-contact bot toggle when present
-  if (contact && contact.bot_active === false) {
+  if (!supabase) {
+    console.warn('Supabase env vars missing; skipping DB persistence.');
     return null;
   }
 
-  const { data: rules } = await supabase
-    .from('auto_replies')
-    .select('*')
-    .eq('is_active', true);
+  try {
+    const { data: contact, error: contactErr } = await supabase
+      .from('contacts')
+      .upsert({
+        channel,
+        external_user_id: String(externalUserId),
+        name: name || `${channel} User`,
+        notes: text
+      }, { onConflict: 'channel,external_user_id' })
+      .select()
+      .single();
 
-  const lower = (text || '').toLowerCase();
-  const rule = (rules || []).find(r => {
-    if (r.channel !== 'all' && r.channel !== channel) return false;
-    const kw = (r.keyword || '').toLowerCase();
-    return r.match_type === 'exact' ? lower === kw : lower.includes(kw);
-  });
+    if (contactErr) {
+      console.error('Supabase contact upsert error:', contactErr.message);
+      return null;
+    }
 
-  if (rule && contact?.id) {
-    await supabase.from('messages').insert({
-      contact_id: contact.id,
-      sender: 'bot',
-      text: rule.reply_text
+    if (contact?.id) {
+      const { error: msgErr } = await supabase.from('messages').insert({
+        contact_id: contact.id,
+        sender: 'user',
+        text
+      });
+      if (msgErr) console.error('Supabase message insert error:', msgErr.message);
+    }
+
+    // Respect per-contact bot toggle when present
+    if (contact && contact.bot_active === false) {
+      return null;
+    }
+
+    const { data: rules, error: rulesErr } = await supabase
+      .from('auto_replies')
+      .select('*')
+      .eq('is_active', true);
+
+    if (rulesErr) {
+      console.error('Supabase auto_replies query error:', rulesErr.message);
+      return null;
+    }
+
+    const lower = (text || '').toLowerCase();
+    const rule = (rules || []).find(r => {
+      if (r.channel !== 'all' && r.channel !== channel) return false;
+      const kw = (r.keyword || '').toLowerCase();
+      return r.match_type === 'exact' ? lower === kw : lower.includes(kw);
     });
-    return rule.reply_text;
+
+    if (rule && contact?.id) {
+      await supabase.from('messages').insert({
+        contact_id: contact.id,
+        sender: 'bot',
+        text: rule.reply_text
+      });
+      return rule.reply_text;
+    }
+    return null;
+  } catch (err) {
+    console.error('recordIncomingMessage error:', err);
+    return null;
   }
-  return null;
 }
 
 // 1. VIBER WEBHOOK
@@ -76,7 +112,7 @@ app.post('/webhook/viber', async (req, res) => {
         name: sender.name,
         text
       });
-      if (reply && process.env.VIBER_BOT_TOKEN) {
+      if (reply && process.env.VIBER_BOT_TOKEN && sender.id) {
         await fetch('https://chatapi.viber.com/pa/send_message', {
           method: 'POST',
           headers: {
@@ -97,8 +133,13 @@ app.post('/webhook/viber', async (req, res) => {
 // 2. TELEGRAM WEBHOOK
 app.post('/webhook/telegram', async (req, res) => {
   try {
+    const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
+    if (secret && req.get('X-Telegram-Bot-Api-Secret-Token') !== secret) {
+      return res.sendStatus(401);
+    }
+
     const msg = req.body?.message || req.body?.edited_message;
-    if (msg?.text) {
+    if (msg?.text && msg?.chat?.id) {
       const chatId = msg.chat.id;
       const name = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || msg.from?.username;
       const reply = await recordIncomingMessage({
@@ -163,4 +204,11 @@ app.post('/webhook/messenger', async (req, res) => {
   }
 });
 
-app.listen(process.env.PORT || 3000, () => console.log('Omnichannel Webhook running'));
+// Global Express error handler so malformed JSON never crashes the process
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled server error:', err);
+  res.status(400).json({ ok: false, error: 'Bad request' });
+});
+
+const port = Number(process.env.PORT) || 3000;
+app.listen(port, () => console.log(`Omnichannel Webhook running on port ${port}`));
