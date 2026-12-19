@@ -26,14 +26,16 @@ app.get('/health', (_req, res) => {
   res.status(200).json({
     ok: true,
     service: 'viberhub-webhook',
-    supabaseConfigured: Boolean(supabase)
+    supabaseConfigured: Boolean(supabase),
+    telegramTokenConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
+    telegramSecretConfigured: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET)
   });
 });
 
 // Helper: upsert contact, store incoming message, and return matching auto-reply
 async function recordIncomingMessage({ channel, externalUserId, name, text }) {
   if (!supabase) {
-    console.warn('Supabase env vars missing; skipping DB persistence.');
+    console.warn('[DB] Supabase env vars missing; skipping DB persistence.');
     return null;
   }
 
@@ -50,7 +52,7 @@ async function recordIncomingMessage({ channel, externalUserId, name, text }) {
       .single();
 
     if (contactErr) {
-      console.error('Supabase contact upsert error:', contactErr.message);
+      console.error('[DB] Supabase contact upsert error:', contactErr.message);
       return null;
     }
 
@@ -60,11 +62,12 @@ async function recordIncomingMessage({ channel, externalUserId, name, text }) {
         sender: 'user',
         text
       });
-      if (msgErr) console.error('Supabase message insert error:', msgErr.message);
+      if (msgErr) console.error('[DB] Supabase message insert error:', msgErr.message);
     }
 
     // Respect per-contact bot toggle when present
     if (contact && contact.bot_active === false) {
+      console.log(`[BOT] Auto-reply paused for contact ${contact.id}`);
       return null;
     }
 
@@ -74,7 +77,7 @@ async function recordIncomingMessage({ channel, externalUserId, name, text }) {
       .eq('is_active', true);
 
     if (rulesErr) {
-      console.error('Supabase auto_replies query error:', rulesErr.message);
+      console.error('[DB] Supabase auto_replies query error:', rulesErr.message);
       return null;
     }
 
@@ -91,11 +94,14 @@ async function recordIncomingMessage({ channel, externalUserId, name, text }) {
         sender: 'bot',
         text: rule.reply_text
       });
+      console.log(`[BOT] Matched rule "${rule.keyword}" -> replying`);
       return rule.reply_text;
     }
+
+    console.log(`[BOT] No active auto-reply rule matched for text="${text}"`);
     return null;
   } catch (err) {
-    console.error('recordIncomingMessage error:', err);
+    console.error('[DB] recordIncomingMessage error:', err);
     return null;
   }
 }
@@ -103,6 +109,7 @@ async function recordIncomingMessage({ channel, externalUserId, name, text }) {
 // 1. VIBER WEBHOOK
 app.post('/webhook/viber', async (req, res) => {
   try {
+    console.log('[VIBER] Incoming event:', req.body?.event);
     if (req.body?.event === 'message') {
       const sender = req.body.sender || {};
       const text = req.body.message?.text || '';
@@ -125,7 +132,7 @@ app.post('/webhook/viber', async (req, res) => {
     }
     res.sendStatus(200);
   } catch (err) {
-    console.error('Viber webhook error:', err);
+    console.error('[VIBER] webhook error:', err);
     res.sendStatus(200);
   }
 });
@@ -135,8 +142,11 @@ app.post('/webhook/telegram', async (req, res) => {
   try {
     const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
     if (secret && req.get('X-Telegram-Bot-Api-Secret-Token') !== secret) {
+      console.warn('[TELEGRAM] Rejected request: secret token mismatch (401)');
       return res.sendStatus(401);
     }
+
+    console.log('[TELEGRAM] Incoming update:', JSON.stringify(req.body || {}));
 
     const msg = req.body?.message || req.body?.edited_message;
     if (msg?.text && msg?.chat?.id) {
@@ -148,19 +158,41 @@ app.post('/webhook/telegram', async (req, res) => {
         name,
         text: msg.text
       });
+
       if (reply && process.env.TELEGRAM_BOT_TOKEN) {
-        await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        const tgRes = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: chatId, text: reply })
         });
+        const tgData = await tgRes.json().catch(() => ({}));
+        if (!tgRes.ok || tgData?.ok === false) {
+          console.error('[TELEGRAM] sendMessage failed:', tgRes.status, tgData);
+        } else {
+          console.log(`[TELEGRAM] Reply sent to chat_id=${chatId}`);
+        }
+      } else if (reply && !process.env.TELEGRAM_BOT_TOKEN) {
+        console.warn('[TELEGRAM] Auto-reply matched, but TELEGRAM_BOT_TOKEN is missing!');
       }
+    } else {
+      console.log('[TELEGRAM] Update received without message.text (ignored)');
     }
     res.sendStatus(200);
   } catch (err) {
-    console.error('Telegram webhook error:', err);
+    console.error('[TELEGRAM] webhook error:', err);
     res.sendStatus(200);
   }
+});
+
+// Safe test route: verifies Render -> Supabase without needing Telegram
+app.get('/webhook/telegram/test', async (_req, res) => {
+  const reply = await recordIncomingMessage({
+    channel: 'telegram',
+    externalUserId: 'test_ping_user',
+    name: 'Webhook Test Ping',
+    text: 'price'
+  });
+  res.json({ ok: true, matchedReply: reply });
 });
 
 // 3. FACEBOOK MESSENGER WEBHOOK (Verify + Receive)
@@ -176,6 +208,7 @@ app.get('/webhook/messenger', (req, res) => {
 
 app.post('/webhook/messenger', async (req, res) => {
   try {
+    console.log('[MESSENGER] Incoming webhook event');
     for (const entry of req.body?.entry || []) {
       for (const event of entry.messaging || []) {
         const senderId = event.sender?.id;
@@ -199,7 +232,7 @@ app.post('/webhook/messenger', async (req, res) => {
     }
     res.sendStatus(200);
   } catch (err) {
-    console.error('Messenger webhook error:', err);
+    console.error('[MESSENGER] webhook error:', err);
     res.sendStatus(200);
   }
 });
